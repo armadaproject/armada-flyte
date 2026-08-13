@@ -93,10 +93,16 @@ wait_ready armada-server 120
 echo "==> armadactl"
 if ! command -v armadactl >/dev/null 2>&1; then
   echo "    downloading armadactl to ~/bin"
+  # Run the installer in a scratch directory: it untars into the working directory and copies only the
+  # binary to ~/bin, so running it from here would leave armadactl plus the release's LICENSE,
+  # MAINTAINERS.md and README.md sitting in hack/ (the last shadowing a plausible real filename).
   # Fail loudly on a download/install error, so it does not surface later as a misleading queue timeout.
-  if ! curl -fsSL https://raw.githubusercontent.com/armadaproject/armada/master/scripts/get-armadactl.sh | bash; then
+  installer_tmp="$(mktemp -d)"
+  if ! (cd "$installer_tmp" && curl -fsSL https://raw.githubusercontent.com/armadaproject/armada/master/scripts/get-armadactl.sh | bash); then
+    rm -rf "$installer_tmp"
     echo "    armadactl install failed; install it manually and re-run" >&2; exit 1
   fi
+  rm -rf "$installer_tmp"
   export PATH="$HOME/bin:$PATH"
   command -v armadactl >/dev/null 2>&1 || { echo "    armadactl not on PATH after install (add ~/bin)" >&2; exit 1; }
 fi
