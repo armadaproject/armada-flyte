@@ -116,9 +116,15 @@ wait_ready armada-executor 150
 # The executor's node reports reach the scheduler through Pulsar, which can be slow to stabilize on a
 # first-ever boot, so allow generously.
 echo "==> waiting for the scheduler to register the executor's capacity"
+# Deliberately no `grep -q` here: -q exits at the first match, which closes the pipe while kubectl
+# is still streaming the (~27KB) log; kubectl then dies of SIGPIPE (141) and `set -o pipefail` makes
+# the whole pipeline fail *because* the match was found — the wait could never succeed. Count matches
+# in a fully-consumed pipeline instead, and test the count.
 scheduler_has_capacity() {
-  kc logs -n armada -l app=armada-scheduler --tail=200 2>/dev/null \
-    | grep -qE "Scheduling on pool .* with capacity \(memory=[0-9]+,cpu=[1-9]"
+  local n
+  n=$(kc logs -n armada -l app=armada-scheduler --tail=200 2>/dev/null \
+    | grep -cE "Scheduling on pool .* with capacity \(memory=[0-9]+,cpu=[1-9]") || true
+  [ "${n:-0}" -gt 0 ]
 }
 if ! retry_until 1200 "the scheduler to register capacity" scheduler_has_capacity; then
   echo "    the executor is Ready but the scheduler still reports no capacity." >&2
