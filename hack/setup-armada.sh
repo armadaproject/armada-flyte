@@ -34,10 +34,15 @@ retry_until() {
 # Deliberately never fails: the gates that matter (queue creation, scheduler capacity) enforce
 # readiness downstream with better error messages; this just avoids racing them.
 wait_ready() {
-  local label=$1 iters=$2
+  local label=$1 iters=$2 n
   for _ in $(seq 1 "$iters"); do
-    kc -n armada get pod -l "app=$label" --field-selector=status.phase=Running \
-      -o name 2>/dev/null | grep -q . && break
+    # Count rather than `grep -q`: -q exits at the first match, and if the producer's output ever
+    # outgrows the pipe buffer it dies of SIGPIPE, which `set -o pipefail` would report as failure
+    # precisely when a pod was found. One pod's name is far short of that today, but the failure is
+    # silent and grows with replica count. See the capacity gate below for the same bug, once real.
+    n=$(kc -n armada get pod -l "app=$label" --field-selector=status.phase=Running \
+      -o name 2>/dev/null | grep -c . ) || true
+    [ "${n:-0}" -gt 0 ] && break
     sleep 4
   done
   kc -n armada wait pod -l "app=$label" --for=condition=Ready=true --timeout=600s >/dev/null 2>&1 || true
