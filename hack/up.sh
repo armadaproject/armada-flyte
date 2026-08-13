@@ -36,6 +36,33 @@ else
   kind create cluster --name "$CLUSTER" --config "$HACK/kind-config.yaml"
 fi
 
+# flyte-binary watches its --config file and exits 1 -- silently, on some builds -- when no inotify
+# instance is available. The limit is per-UID, and kubelet plus one containerd-shim per pod already
+# hold most of the common default of 128, so whether Flyte still fits is a race.
+#
+# The knob is not namespaced: a write inside a node container applies to the whole kernel, which is a
+# disposable VM under Docker/Rancher Desktop but the developer's own machine on native Linux. So
+# report it by default, and only apply it when asked.
+INOTIFY_MIN="${INOTIFY_MIN:-512}"
+inotify_have=$(docker run --rm alpine sysctl -n fs.inotify.max_user_instances 2>/dev/null || echo 0)
+if [ "${inotify_have:-0}" -lt "$INOTIFY_MIN" ]; then
+  if [ "${ALLOW_HOST_SYSCTL:-0}" = "1" ]; then
+    echo "==> raising the kernel's inotify limits (ALLOW_HOST_SYSCTL=1)"
+    for node in $(kind get nodes --name "$CLUSTER"); do
+      docker exec "$node" sysctl -q -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576
+    done
+    echo "    fs.inotify.max_user_instances=1024 (runtime only; resets when the kernel restarts)"
+  else
+    echo "    NOTE: fs.inotify.max_user_instances is $inotify_have; flyte-binary may fail to start." >&2
+    echo "    This limit is shared kernel-wide and cannot be set per container. To raise it:" >&2
+    echo "      sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576" >&2
+    echo "    Or re-run with ALLOW_HOST_SYSCTL=1 to let this script apply it (Docker/Rancher Desktop" >&2
+    echo "    users are only changing their Docker VM; on native Linux this is your own kernel)." >&2
+    echo "    Either way it is runtime-only and resets when the kernel restarts, so it may be needed" >&2
+    echo "    again after a reboot." >&2
+  fi
+fi
+
 echo "==> Armada"
 KIND_CLUSTER="$CLUSTER" "$HACK/setup-armada.sh"
 
