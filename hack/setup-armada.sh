@@ -34,10 +34,15 @@ retry_until() {
 # Deliberately never fails: the gates that matter (queue creation, scheduler capacity) enforce
 # readiness downstream with better error messages; this just avoids racing them.
 wait_ready() {
-  local label=$1 iters=$2
+  local label=$1 iters=$2 n
   for _ in $(seq 1 "$iters"); do
-    kc -n armada get pod -l "app=$label" --field-selector=status.phase=Running \
-      -o name 2>/dev/null | grep -q . && break
+    # Count rather than `grep -q`: -q exits at the first match, and if the producer's output ever
+    # outgrows the pipe buffer it dies of SIGPIPE, which `set -o pipefail` would report as failure
+    # precisely when a pod was found. One pod's name is far short of that today, but the failure is
+    # silent and grows with replica count. See the capacity gate below for the same bug, once real.
+    n=$(kc -n armada get pod -l "app=$label" --field-selector=status.phase=Running \
+      -o name 2>/dev/null | grep -c . ) || true
+    [ "${n:-0}" -gt 0 ] && break
     sleep 4
   done
   kc -n armada wait pod -l "app=$label" --for=condition=Ready=true --timeout=600s >/dev/null 2>&1 || true
@@ -93,10 +98,16 @@ wait_ready armada-server 120
 echo "==> armadactl"
 if ! command -v armadactl >/dev/null 2>&1; then
   echo "    downloading armadactl to ~/bin"
+  # Run the installer in a scratch directory: it untars into the working directory and copies only the
+  # binary to ~/bin, so running it from here would leave armadactl plus the release's LICENSE,
+  # MAINTAINERS.md and README.md sitting in hack/ (the last shadowing a plausible real filename).
   # Fail loudly on a download/install error, so it does not surface later as a misleading queue timeout.
-  if ! curl -fsSL https://raw.githubusercontent.com/armadaproject/armada/master/scripts/get-armadactl.sh | bash; then
+  installer_tmp="$(mktemp -d)"
+  if ! (cd "$installer_tmp" && curl -fsSL https://raw.githubusercontent.com/armadaproject/armada/master/scripts/get-armadactl.sh | bash); then
+    rm -rf "$installer_tmp"
     echo "    armadactl install failed; install it manually and re-run" >&2; exit 1
   fi
+  rm -rf "$installer_tmp"
   export PATH="$HOME/bin:$PATH"
   command -v armadactl >/dev/null 2>&1 || { echo "    armadactl not on PATH after install (add ~/bin)" >&2; exit 1; }
 fi
@@ -116,9 +127,15 @@ wait_ready armada-executor 150
 # The executor's node reports reach the scheduler through Pulsar, which can be slow to stabilize on a
 # first-ever boot, so allow generously.
 echo "==> waiting for the scheduler to register the executor's capacity"
+# Deliberately no `grep -q` here: -q exits at the first match, which closes the pipe while kubectl
+# is still streaming the (~27KB) log; kubectl then dies of SIGPIPE (141) and `set -o pipefail` makes
+# the whole pipeline fail *because* the match was found — the wait could never succeed. Count matches
+# in a fully-consumed pipeline instead, and test the count.
 scheduler_has_capacity() {
-  kc logs -n armada -l app=armada-scheduler --tail=200 2>/dev/null \
-    | grep -qE "Scheduling on pool .* with capacity \(memory=[0-9]+,cpu=[1-9]"
+  local n
+  n=$(kc logs -n armada -l app=armada-scheduler --tail=200 2>/dev/null \
+    | grep -cE "Scheduling on pool .* with capacity \(memory=[0-9]+,cpu=[1-9]") || true
+  [ "${n:-0}" -gt 0 ]
 }
 if ! retry_until 1200 "the scheduler to register capacity" scheduler_has_capacity; then
   echo "    the executor is Ready but the scheduler still reports no capacity." >&2
